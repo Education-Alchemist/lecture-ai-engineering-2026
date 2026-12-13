@@ -3,6 +3,8 @@ import json
 import os
 import boto3
 import re  # 正規表現モジュールをインポート
+import urllib.request
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -22,6 +24,47 @@ bedrock_region = None
 
 # モデルID
 MODEL_ID = os.environ.get("MODEL_ID", "us.amazon.nova-lite-v1:0")
+
+
+# Gemini APIキーはLambdaの実行中に再利用する
+gemini_api_key = None
+
+
+def invoke_gemini(request_payload):
+    global gemini_api_key
+
+    # Secrets ManagerからAPIキーを取得（初回だけ）
+    if gemini_api_key is None:
+        secret_arn = os.environ["GEMINI_SECRET_ARN"]
+        gemini_api_key = boto3.client("secretsmanager").get_secret_value(
+            SecretId=secret_arn
+        )["SecretString"]
+
+    # Gemini APIの接続先
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{MODEL_ID}:generateContent"
+    )
+
+    # Geminiに送信するHTTPリクエスト
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(request_payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": gemini_api_key,
+        },
+        method="POST",
+    )
+
+    # APIを呼び出して回答を取得
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        print("Gemini API HTTP status:", error.code)
+        raise RuntimeError(f"Gemini API HTTP {error.code}") from None
+
 
 # ------------------------------------------------------------
 # 共有の Bedrock への切り替え
@@ -172,6 +215,76 @@ def lambda_handler(event, context):
             "role": "user",
             "content": message
         })
+
+
+        # Geminiモデルが指定された場合だけGemini APIを使う
+        if MODEL_ID.startswith("gemini-"):
+
+            # 会話履歴をGemini用の形式に変換
+            gemini_contents = []
+            for msg in messages:
+                gemini_contents.append({
+                    "role": "model" if msg["role"] == "assistant" else "user",
+                    "parts": [{"text": msg["content"]}]
+                })
+
+            # Gemini用の患者AI設定
+            request_payload = {
+                "systemInstruction": {
+                    "parts": [{
+                        "text": (
+                            "あなたは看護学生の問診練習に参加する架空の患者です。"
+                            "68歳の女性で、3日前から息切れがあります。"
+                            "階段を上ると悪化し、夜中に息苦しくて目が覚めることがあります。"
+                            "学生の質問に患者として自然な短い文章で答えてください。"
+                            "聞かれていない症状や診断名を自分から明かさないでください。"
+                            "看護師への指導やアセスメントは行わないでください。"
+                            "設定にない情報は推測せず、分からないと答えてください。"
+                        )
+                    }]
+                },
+                "contents": gemini_contents,
+                "generationConfig": {
+                    "maxOutputTokens": 512,
+                    "temperature": 0.7,
+                    "topP": 0.9
+                }
+            }
+
+            # Gemini APIを呼び出す
+            response_body = invoke_gemini(request_payload)
+
+            # 使用モデルとトークン数をログに記録
+            print("Gemini response metadata:", json.dumps({
+                "modelVersion": response_body.get("modelVersion"),
+                "usageMetadata": response_body.get("usageMetadata")
+            }, ensure_ascii=False))
+
+            # Geminiの回答を取得
+            candidates = response_body.get("candidates", [])
+            if not candidates:
+                raise Exception("No candidates from Gemini")
+
+            parts = candidates[0].get("content", {}).get("parts", [])
+            assistant_response = "".join(
+                part.get("text", "") for part in parts
+            ).strip()
+
+            if not assistant_response:
+                raise Exception("No text response from Gemini")
+
+            # 画面へ返す会話履歴を更新
+            messages.append({
+                "role": "assistant",
+                "content": assistant_response
+            })
+
+            return make_response(200, {
+                "success": True,
+                "response": assistant_response,
+                "conversationHistory": messages
+            })
+
 
         # Nova Liteモデル用のリクエストペイロードを構築
         # 会話履歴を含める
